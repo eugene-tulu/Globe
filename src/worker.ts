@@ -21,6 +21,9 @@ interface Env {
   ASSETS: AssetFetcher
   FEEDBACK_KV?: KVNamespaceLike
   FEEDBACK_WEBHOOK_URL?: string
+  AGENTMAIL_API_KEY?: string
+  AGENTMAIL_INBOX_ID?: string
+  FEEDBACK_EMAIL_TO?: string
   GLOBE_EVENTS: AnalyticsEngineDataset
   METRICS_PASSWORD?: string
   METRICS_USERNAME?: string
@@ -243,6 +246,36 @@ async function metricsSummary(request: Request, env: Env): Promise<Response> {
   }
 }
 
+
+async function sendFeedbackEmail(env: Env, record: string, payload: { email: string; message: string; type: string }): Promise<boolean> {
+  const apiKey = env.AGENTMAIL_API_KEY?.trim()
+  const inboxId = env.AGENTMAIL_INBOX_ID?.trim()
+  if (!apiKey || !inboxId) return false
+  const to = env.FEEDBACK_EMAIL_TO?.trim() || inboxId
+  try {
+    const response = await fetch(
+      `https://api.agentmail.to/v0/inboxes/${encodeURIComponent(inboxId)}/messages/send`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': `globe-feedback-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        },
+        body: JSON.stringify({
+          to,
+          subject: `[Globe] ${payload.type === 'feature' ? 'Feature request' : 'Feedback'} from ${payload.email}`,
+          text: `Type: ${payload.type}\nFrom: ${payload.email}\n\n${payload.message}\n\n---\n${record}`,
+        }),
+      },
+    )
+    return response.ok
+  } catch (error) {
+    console.error('AgentMail send failed', error)
+    return false
+  }
+}
+
 async function receiveFeedback(request: Request, env: Env): Promise<Response> {
   if (request.method !== 'POST') return new Response(null, { status: 405 })
   const origin = request.headers.get('origin')
@@ -264,6 +297,7 @@ async function receiveFeedback(request: Request, env: Env): Promise<Response> {
   const record = JSON.stringify({ email, message, type, at: new Date().toISOString(), ua: safeText(request.headers.get('user-agent'), 200) })
 
   let stored = false
+  if (await sendFeedbackEmail(env, record, { email, message, type })) stored = true
   if (env.FEEDBACK_KV) {
     try {
       await env.FEEDBACK_KV.put(`feedback:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`, record)

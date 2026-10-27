@@ -20,3 +20,9 @@ not_found_handling = "single-page-application"
 #
 # Or set a secret: wrangler secret put FEEDBACK_WEBHOOK_URL
 # (e.g. a Formspree/Zapier/email webhook URL)
+
+
+# AgentMail delivery (optional). Set these secrets to email feedback/requests:
+# wrangler secret put AGENTMAIL_API_KEY
+# wrangler secret put AGENTMAIL_INBOX_ID
+# wrangler secret put FEEDBACK_EMAIL_TO   # optional recipient; defaults to inbox id
