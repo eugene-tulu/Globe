@@ -13,7 +13,7 @@ export interface DownloadBoundaryName {
   parent_name?: string | null
 }
 
-export const API_BASE = (import.meta.env.VITE_API_BASE ?? 'https://gaul.trigis.space').replace(/\/$/, '')
+export const API_BASE = (import.meta.env.VITE_API_BASE ?? 'https://209.38.197.161/gaul').replace(/\/$/, '')
 
 async function request<T>(path: string): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`)
