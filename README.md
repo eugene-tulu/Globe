@@ -9,7 +9,7 @@ pnpm install
 pnpm dev
 ```
 
-The app uses `https://gaul.trigis.space` by default. Set `VITE_API_BASE` to point at another compatible API:
+The app uses `https://209.38.197.161/gaul` by default (the API is exposed under `/gaul/` on the server IP while the domain is unavailable). Set `VITE_API_BASE` to point at another compatible API:
 
 ```bash
 VITE_API_BASE=http://localhost:8000 pnpm dev

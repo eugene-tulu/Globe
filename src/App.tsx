@@ -343,7 +343,7 @@ function App() {
         <nav className="nav-links" aria-label="Main navigation">
           <a href="#builder">Builder</a>
           <a href="#how-it-works">How it works</a>
-          <a href="https://gaul.trigis.space/docs" target="_blank" rel="noreferrer">API docs ↗</a>
+          <a href="https://209.38.197.161/gaul/docs" target="_blank" rel="noreferrer">API docs ↗</a>
         </nav>
         <button className="nav-cta" onClick={scrollToBuilder}>Try it free <span>↗</span></button>
       </header>
