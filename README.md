@@ -45,6 +45,28 @@ pnpm exec wrangler secret put METRICS_PASSWORD
 
 Use a strong, unique password. The dashboard is served by the Worker and protected with HTTP Basic authentication; do not link to it publicly. The `GLOBE_EVENTS` Analytics Engine dataset is created automatically on the first recorded event.
 
+## Study Area Map add-on (paid)
+
+Free boundary browsing and downloads are unchanged. The paid add-on turns one selected boundary — or a user-supplied GeoJSON / zipped Shapefile — into a publication-ready A4 study area map (vector PDF + 300 dpi PNG) with automatic projection, scale, locator insets, legend, point labels, caption and source attribution.
+
+- Frontend: `src/lib/mapAddon.ts`, `src/components/StudyMapStudio.tsx`, and the offer/return flow in `src/App.tsx`.
+- Worker API: `/__globe/map/config`, `/__globe/map/checkout`, `/__globe/map/claim`, `/__globe/map/render` in `src/worker.ts`. Payments use a one-time Creem checkout; a verified payment returns a 30-day HMAC-signed map pass bound to the boundary or custom-AOI mode.
+- Renderer: `map-service/` (FastAPI + Matplotlib/Shapely/pyproj). See `map-service/README.md` for the API contract, tests, Docker image and nginx setup.
+- ICP and product brief: `docs/icp-study-area-map.md`.
+- Sample output used in the offer: `public/samples/study-area-map-sample.png` and `.pdf`.
+
+Required Worker secrets:
+
+```bash
+pnpm exec wrangler secret put CREEM_API_KEY
+pnpm exec wrangler secret put CREEM_PRODUCT_MAP
+pnpm exec wrangler secret put MAP_TOKEN_SECRET
+pnpm exec wrangler secret put MAP_RENDER_URL
+pnpm exec wrangler secret put MAP_RENDER_SECRET
+```
+
+`MAP_PRICE_LABEL` lives in `wrangler.toml` (`$19` by default). Set `CREEM_TEST_MODE=1` to use Creem's test API. Without these secrets the add-on shows “Study map checkout coming soon” and the existing free product works normally.
+
 ## Current product slice
 
 - Quiet, space-set SVG globe hero built from open world-boundary data, with drag-to-spin, scroll zoom, gentle auto-rotation, and no WebGL requirement. It starts with a randomized constellation of visible country lights; clicking a country retires those idle lights, highlights only that country, and pre-fills the builder below.

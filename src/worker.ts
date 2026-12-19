@@ -27,6 +27,14 @@ interface Env {
   GLOBE_EVENTS: AnalyticsEngineDataset
   METRICS_PASSWORD?: string
   METRICS_USERNAME?: string
+  CREEM_API_KEY?: string
+  CREEM_API_BASE?: string
+  CREEM_PRODUCT_MAP?: string
+  CREEM_TEST_MODE?: string
+  MAP_PRICE_LABEL?: string
+  MAP_TOKEN_SECRET?: string
+  MAP_RENDER_URL?: string
+  MAP_RENDER_SECRET?: string
 }
 
 interface ExecutionContextLike {
@@ -41,6 +49,10 @@ type EventName =
   | 'boundary_selected'
   | 'download_started'
   | 'boundary_downloaded'
+  | 'study_map_checkout_started'
+  | 'study_map_claimed'
+  | 'study_map_generated'
+  | 'study_map_downloaded'
 
 interface TrackingPayload {
   boundary?: string
@@ -70,6 +82,10 @@ const eventNames = new Set<EventName>([
   'boundary_selected',
   'download_started',
   'boundary_downloaded',
+  'study_map_checkout_started',
+  'study_map_claimed',
+  'study_map_generated',
+  'study_map_downloaded',
 ])
 
 function json(body: unknown, status = 200): Response {
@@ -320,11 +336,388 @@ async function receiveFeedback(request: Request, env: Env): Promise<Response> {
   return new Response(null, { status: 204 })
 }
 
+// ---------------------------------------------------------------------------
+// Study Area Map add-on: one-time Creem checkout, signed map pass, renderer proxy
+// ---------------------------------------------------------------------------
+const MAP_PRODUCT = 'globe_study_area_map'
+const MAP_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
+
+interface MapTokenPayload {
+  v: 1
+  typ: 'globe_map'
+  mode: 'boundary' | 'aoi'
+  bid: string
+  lvl: number
+  nm: string
+  ctry: string
+  par: string
+  sid: string
+  iat: number
+  exp: number
+}
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+function base64UrlDecode(value: string): Uint8Array<ArrayBuffer> {
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((value.length + 3) % 4)
+  const binary = atob(padded)
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length))
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+  return bytes
+}
+
+function utf8ToBase64Url(value: string): string {
+  return base64UrlEncode(new TextEncoder().encode(value))
+}
+
+function base64UrlToUtf8(value: string): string {
+  return new TextDecoder().decode(base64UrlDecode(value))
+}
+
+async function hmacKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { hash: 'SHA-256', name: 'HMAC' }, false, ['sign', 'verify'])
+}
+
+async function signMapToken(payload: MapTokenPayload, secret: string): Promise<string> {
+  const body = utf8ToBase64Url(JSON.stringify(payload))
+  const signature = await crypto.subtle.sign('HMAC', await hmacKey(secret), new TextEncoder().encode(body))
+  return `${body}.${base64UrlEncode(new Uint8Array(signature))}`
+}
+
+async function verifyMapToken(token: unknown, secret: string): Promise<MapTokenPayload | null> {
+  if (typeof token !== 'string' || token.length > 4096) return null
+  const [body, signature] = token.split('.')
+  if (!body || !signature) return null
+  try {
+    const valid = await crypto.subtle.verify('HMAC', await hmacKey(secret), base64UrlDecode(signature), new TextEncoder().encode(body))
+    if (!valid) return null
+    const payload = JSON.parse(base64UrlToUtf8(body)) as MapTokenPayload
+    if (!payload || payload.v !== 1 || payload.typ !== 'globe_map') return null
+    if (!Number.isFinite(payload.exp) || payload.exp * 1000 < Date.now()) return null
+    if (payload.mode !== 'boundary' && payload.mode !== 'aoi') return null
+    if (typeof payload.bid !== 'string' || payload.bid.length < 1 || payload.bid.length > 40) return null
+    return payload
+  } catch {
+    return null
+  }
+}
+
+function mapAddonEnabled(env: Env): boolean {
+  return Boolean(
+    (env.CREEM_API_KEY ?? '').trim()
+    && (env.CREEM_PRODUCT_MAP ?? '').trim()
+    && (env.MAP_TOKEN_SECRET ?? '').trim()
+    && (env.MAP_RENDER_URL ?? '').trim()
+    && (env.MAP_RENDER_SECRET ?? '').trim(),
+  )
+}
+
+function sameOriginRequest(request: Request): boolean {
+  const origin = request.headers.get('origin')
+  return !origin || origin === new URL(request.url).origin
+}
+
+function creemApiBase(env: Env): string {
+  const override = (env.CREEM_API_BASE ?? '').trim()
+  if (override) return override.replace(/\/$/, '')
+  return (env.CREEM_TEST_MODE ?? '').trim() === '1' ? 'https://test-api.creem.io' : 'https://api.creem.io'
+}
+
+async function creemRequest(env: Env, path: string, init: RequestInit = {}): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }> {
+  const headers: Record<string, string> = {
+    'x-api-key': (env.CREEM_API_KEY ?? '').trim(),
+    ...(init.body ? { 'content-type': 'application/json' } : {}),
+  }
+  if (init.headers) Object.assign(headers, init.headers)
+  const response = await fetch(`${creemApiBase(env)}${path}`, { ...init, headers })
+  const text = await response.text()
+  let data: Record<string, unknown> | null = null
+  try {
+    const parsed = text ? JSON.parse(text) : null
+    data = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null
+  } catch {
+    data = null
+  }
+  return { ok: response.ok, status: response.status, data }
+}
+
+function mapConfigHandler(env: Env): Response {
+  return json({
+    enabled: mapAddonEnabled(env),
+    priceLabel: (env.MAP_PRICE_LABEL ?? '').trim() || '$19',
+    currency: 'USD',
+  })
+}
+
+async function mapCheckoutHandler(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'POST') return new Response(null, { status: 405 })
+  if (!sameOriginRequest(request)) return new Response(null, { status: 403 })
+  if (!mapAddonEnabled(env)) return json({ error: 'Payments are not configured yet.' }, 503)
+
+  let body: Record<string, unknown>
+  try {
+    body = await request.json() as Record<string, unknown>
+  } catch {
+    return json({ error: 'Invalid request.' }, 400)
+  }
+
+  const mode = body.mode === 'aoi' ? 'aoi' : body.mode === 'boundary' ? 'boundary' : null
+  if (!mode) return json({ error: 'Choose a study area to map.' }, 422)
+
+  let boundaryId = ''
+  let boundaryName = ''
+  let boundaryLevel = -1
+  let country = ''
+  let parentName = ''
+  if (mode === 'boundary') {
+    boundaryId = safeText(body.boundaryId, 40)
+    boundaryName = safeText(body.name, 100)
+    country = safeText(body.country, 80)
+    parentName = safeText(body.parentName, 80)
+    if (!/^-?\d+:[012]:-?\d+$/.test(boundaryId)) return json({ error: 'Select a valid boundary to map.' }, 422)
+    if (!boundaryName) return json({ error: 'The boundary name is missing.' }, 422)
+    boundaryLevel = Number(boundaryId.split(':')[1])
+  } else {
+    boundaryId = 'custom'
+    boundaryName = safeText(body.aoiName, 80) || 'Study area'
+  }
+
+  const origin = new URL(request.url).origin
+  const randomHex = crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+  const requestId = `globe-map-${mode}-${boundaryId.replace(/:/g, '-')}-${randomHex}`
+  const metadata: Record<string, string> = {
+    product: MAP_PRODUCT,
+    mode,
+    boundary_id: boundaryId,
+    boundary_name: boundaryName,
+    boundary_level: String(boundaryLevel),
+  }
+  if (country) metadata.country = country
+  if (parentName) metadata.parent_name = parentName
+
+  try {
+    const result = await creemRequest(env, '/v1/checkouts', {
+      method: 'POST',
+      body: JSON.stringify({
+        product_id: (env.CREEM_PRODUCT_MAP ?? '').trim(),
+        request_id: requestId,
+        success_url: `${origin}/?map=return`,
+        metadata,
+      }),
+    })
+    const checkoutUrl = result.data && typeof result.data.checkout_url === 'string' ? result.data.checkout_url : ''
+    if (!result.ok || !checkoutUrl) {
+      console.error('Creem checkout failed', result.status, String(result.data?.message ?? result.data?.error ?? ''))
+      return json({ error: 'Checkout is temporarily unavailable. Please try again in a moment.' }, 502)
+    }
+    return json({ checkoutUrl, checkoutId: typeof result.data?.id === 'string' ? result.data.id : null })
+  } catch (error) {
+    console.error('Creem checkout request failed', error)
+    return json({ error: 'Checkout is temporarily unavailable. Please try again in a moment.' }, 502)
+  }
+}
+
+function readMetadata(value: unknown): Record<string, unknown> {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+    } catch {
+      return {}
+    }
+  }
+  return {}
+}
+
+async function mapClaimHandler(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'POST') return new Response(null, { status: 405 })
+  if (!sameOriginRequest(request)) return new Response(null, { status: 403 })
+  if (!mapAddonEnabled(env)) return json({ error: 'Payments are not configured yet.' }, 503)
+
+  let body: Record<string, unknown>
+  try {
+    body = await request.json() as Record<string, unknown>
+  } catch {
+    return json({ error: 'Invalid request.' }, 400)
+  }
+  const checkoutId = safeText(body.checkoutId, 128)
+  if (!/^[A-Za-z0-9_-]{6,128}$/.test(checkoutId)) return json({ error: 'The payment reference is missing.' }, 422)
+
+  try {
+    const result = await creemRequest(env, `/v1/checkouts?checkout_id=${encodeURIComponent(checkoutId)}`, { method: 'GET' })
+    if (!result.ok || !result.data) {
+      return json({ error: 'We could not verify that payment yet. If you were charged, wait a moment and try again.' }, 402)
+    }
+    const checkout = result.data
+    const order = checkout.order && typeof checkout.order === 'object' ? checkout.order as Record<string, unknown> : {}
+    const status = String(checkout.status ?? '').toLowerCase()
+    const orderStatus = String(order.status ?? '').toLowerCase()
+    if (status !== 'completed' && status !== 'paid' && orderStatus !== 'paid') {
+      return json({ error: 'This payment has not completed yet. If you were just charged, wait a moment and try again.' }, 402)
+    }
+
+    const meta = readMetadata(checkout.metadata ?? order.metadata)
+    const productValue = checkout.product
+    const productId = typeof productValue === 'string'
+      ? productValue
+      : productValue && typeof productValue === 'object' && typeof (productValue as Record<string, unknown>).id === 'string'
+        ? String((productValue as Record<string, unknown>).id)
+        : typeof checkout.product_id === 'string'
+          ? checkout.product_id
+          : ''
+    const expectedProduct = (env.CREEM_PRODUCT_MAP ?? '').trim()
+    if (productId) {
+      if (productId !== expectedProduct) return json({ error: 'This payment is not for a study area map.' }, 402)
+    } else if (safeText(meta.product, 60) !== MAP_PRODUCT) {
+      return json({ error: 'This payment is not for a study area map.' }, 402)
+    }
+
+    const requestId = safeText(checkout.request_id, 140)
+    const requestMatch = /^globe-map-(boundary|aoi)-([0-9]+-[0-2]-[0-9]+|custom)-[0-9a-f]{8,32}$/.exec(requestId)
+    let mode: 'boundary' | 'aoi' = meta.mode === 'aoi' || meta.boundary_id === 'custom' ? 'aoi' : 'boundary'
+    if (!meta.mode && !meta.boundary_id && requestMatch) mode = requestMatch[1] === 'aoi' ? 'aoi' : 'boundary'
+    let boundaryId = safeText(meta.boundary_id, 40)
+    if (!boundaryId && requestMatch) boundaryId = requestMatch[1] === 'aoi' ? 'custom' : requestMatch[2].replace(/-/g, ':')
+    if (mode === 'aoi') boundaryId = 'custom'
+    if (mode === 'boundary' && !/^-?\d+:[012]:-?\d+$/.test(boundaryId)) {
+      return json({ error: 'Payment verified, but the map details are missing. Please contact us with your receipt.' }, 422)
+    }
+    const level = mode === 'aoi' ? -1 : Number(boundaryId.split(':')[1])
+    const name = safeText(meta.boundary_name, 100) || 'Study area'
+    const country = safeText(meta.country, 80)
+    const parentName = safeText(meta.parent_name, 80)
+    const now = Math.floor(Date.now() / 1000)
+    const payload: MapTokenPayload = {
+      v: 1,
+      typ: 'globe_map',
+      mode,
+      bid: boundaryId,
+      lvl: Number.isFinite(level) ? level : -1,
+      nm: name,
+      ctry: country,
+      par: parentName,
+      sid: checkoutId,
+      iat: now,
+      exp: now + MAP_TOKEN_TTL_SECONDS,
+    }
+    const token = await signMapToken(payload, (env.MAP_TOKEN_SECRET ?? '').trim())
+    return json({
+      token,
+      boundary: { id: boundaryId, name, level: payload.lvl, country, parentName, mode },
+      expiresAt: payload.exp,
+    })
+  } catch (error) {
+    console.error('Creem verification failed', error)
+    return json({ error: 'We could not verify that payment yet. If you were charged, wait a moment and try again.' }, 502)
+  }
+}
+
+async function mapRenderHandler(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'POST') return new Response(null, { status: 405 })
+  if (!sameOriginRequest(request)) return new Response(null, { status: 403 })
+  if (!mapAddonEnabled(env)) return json({ error: 'Payments are not configured yet.' }, 503)
+
+  let body: Record<string, unknown>
+  try {
+    body = await request.json() as Record<string, unknown>
+  } catch {
+    return json({ error: 'Invalid request.' }, 400)
+  }
+  const payload = await verifyMapToken(body.token, (env.MAP_TOKEN_SECRET ?? '').trim())
+  if (!payload) return json({ error: 'This map pass is invalid or has expired. Please reopen your map from this browser.' }, 401)
+
+  const upstreamPayload: Record<string, unknown> = { title: safeText(body.title, 110) }
+  if (Array.isArray(body.annotations)) {
+    const annotations: Array<{ name: string; lon: number; lat: number; approximate: boolean }> = []
+    for (const item of body.annotations.slice(0, 6)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const record = item as Record<string, unknown>
+      const name = safeText(record.name, 60)
+      const lon = typeof record.lon === 'number' ? record.lon : Number(record.lon)
+      const lat = typeof record.lat === 'number' ? record.lat : Number(record.lat)
+      if (!name || !Number.isFinite(lon) || !Number.isFinite(lat) || lon < -180 || lon > 180 || lat < -90 || lat > 90) {
+        return json({ error: 'Each map label needs a name and a valid longitude and latitude.' }, 422)
+      }
+      annotations.push({ name, lon, lat, approximate: record.approximate === true })
+    }
+    if (annotations.length) upstreamPayload.annotations = annotations
+  }
+  if (payload.mode === 'aoi') {
+    const aoi = body.aoi
+    if (!aoi || typeof aoi !== 'object' || Array.isArray(aoi)) {
+      return json({ error: 'Upload your study area polygon to generate this map.' }, 422)
+    }
+    let serialized = ''
+    try {
+      serialized = JSON.stringify(aoi)
+    } catch {
+      return json({ error: 'That study area polygon could not be read.' }, 422)
+    }
+    if (serialized.length > 2_500_000) {
+      return json({ error: 'That study area polygon is too large. Simplify it and try again.' }, 413)
+    }
+    upstreamPayload.aoi = aoi
+    upstreamPayload.aoi_name = payload.nm || safeText(body.aoiName, 80) || 'Study area'
+  } else {
+    upstreamPayload.boundary_id = payload.bid
+  }
+
+  const renderBase = (env.MAP_RENDER_URL ?? '').trim().replace(/\/$/, '')
+  let upstream: Response
+  try {
+    upstream = await fetch(`${renderBase}/render`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-map-secret': (env.MAP_RENDER_SECRET ?? '').trim(),
+      },
+      body: JSON.stringify(upstreamPayload),
+    })
+  } catch (error) {
+    console.error('Map renderer unavailable', error)
+    return json({ error: 'The map service is temporarily unavailable. Please try again in a moment.' }, 502)
+  }
+
+  if (upstream.ok) {
+    return new Response(upstream.body, {
+      status: 200,
+      headers: {
+        'cache-control': 'no-store',
+        'content-type': 'application/json; charset=utf-8',
+        'x-content-type-options': 'nosniff',
+      },
+    })
+  }
+
+  const errorText = await upstream.text()
+  let upstreamError: Record<string, unknown> | null = null
+  try {
+    const parsed = errorText ? JSON.parse(errorText) : null
+    upstreamError = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null
+  } catch {
+    upstreamError = null
+  }
+  const message = upstreamError && typeof upstreamError.error === 'string'
+    ? upstreamError.error
+    : 'The map could not be generated. Please try again.'
+  console.error('Map renderer failed', upstream.status, message)
+  return json({ error: message }, upstream.status === 422 || upstream.status === 413 ? 422 : 502)
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContextLike): Promise<Response> {
     const url = new URL(request.url)
     if (url.pathname === '/__globe/events') return receiveEvent(request, env, ctx)
     if (url.pathname === '/__globe/feedback') return receiveFeedback(request, env)
+    if (url.pathname === '/__globe/map/config') return mapConfigHandler(env)
+    if (url.pathname === '/__globe/map/checkout') return mapCheckoutHandler(request, env)
+    if (url.pathname === '/__globe/map/claim') return mapClaimHandler(request, env)
+    if (url.pathname === '/__globe/map/render') return mapRenderHandler(request, env)
     if (url.pathname === '/__globe/metrics/summary') return metricsSummary(request, env)
     if (url.pathname === '/metrics' || url.pathname === '/metrics/') {
       const auth = authRequired(request, env)

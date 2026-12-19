@@ -1,7 +1,26 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { BoundaryMap } from './components/BoundaryMap'
+import { StudyMapStudio } from './components/StudyMapStudio'
 import { track, trackDownload, trackPageView } from './lib/analytics'
 import { downloadCollection, getBoundaries, getBoundaryIndex, getCountries, getDataset, getDownloadFilename } from './lib/api'
+import {
+  claimMapPurchase,
+  clearPendingMapRequest,
+  createMapCheckout,
+  findEntitlementForBoundary,
+  getMapConfig,
+  loadEntitlements,
+  loadPendingMapRequest,
+  parseStudyAreaFile,
+  saveEntitlement,
+  savePendingMapRequest,
+} from './lib/mapAddon'
+import type {
+  MapConfig,
+  MapEntitlement,
+  StudyAreaBoundary,
+  StudyMapMode,
+} from './lib/mapAddon'
 import type {
   BoundaryCollection,
   BoundaryFeature,
@@ -92,6 +111,24 @@ function App() {
   const [feedbackMessage, setFeedbackMessage] = useState('')
   const [feedbackStatus, setFeedbackStatus] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle')
   const [feedbackError, setFeedbackError] = useState<string | null>(null)
+  const [mapConfig, setMapConfig] = useState<MapConfig>({ enabled: false, priceLabel: '$19', currency: 'USD' })
+  const [mapMode, setMapMode] = useState<StudyMapMode>('boundary')
+  const [mapTitle, setMapTitle] = useState('')
+  const [mapAoi, setMapAoi] = useState<{ geojson: GeoJSON.FeatureCollection; name: string; featureCount: number; vertexCount: number } | null>(null)
+  const [mapAoiBusy, setMapAoiBusy] = useState(false)
+  const [mapAoiError, setMapAoiError] = useState<string | null>(null)
+  const [mapCheckoutBusy, setMapCheckoutBusy] = useState(false)
+  const [mapError, setMapError] = useState<string | null>(null)
+  const [mapEntitlements, setMapEntitlements] = useState<MapEntitlement[]>(() => loadEntitlements())
+  const [mapStudio, setMapStudio] = useState<{
+    entitlement: MapEntitlement
+    title?: string
+    aoi?: GeoJSON.FeatureCollection | null
+    aoiName?: string
+    autoGenerate?: boolean
+  } | null>(null)
+  const [mapReturn, setMapReturn] = useState<{ state: 'idle' | 'verifying' | 'error'; message?: string; checkoutId?: string }>({ state: 'idle' })
+  const mapReturnHandled = useRef(false)
 
   const specificSelection = selectionMode === 'specific' && level > 0
   const selectedBoundaryIds = useMemo(() => selectedBoundaries.map((boundary) => boundary.id), [selectedBoundaries])
@@ -127,6 +164,83 @@ function App() {
 
   useEffect(() => {
     trackPageView()
+  }, [])
+
+  const claimAndOpenMap = async (checkoutId: string) => {
+    setMapReturn({ state: 'verifying', checkoutId })
+    try {
+      const entitlement = await claimMapPurchase(checkoutId)
+      const pending = loadPendingMapRequest()
+      let merged = entitlement
+      let studioTitle = ''
+      let studioAoi: GeoJSON.FeatureCollection | null = null
+      let studioAoiName = entitlement.boundary.name
+      if (pending && pending.mode === entitlement.boundary.mode) {
+        studioTitle = pending.title || ''
+        studioAoiName = pending.aoiName || pending.boundary.name || studioAoiName
+        if (entitlement.boundary.mode === 'aoi') studioAoi = pending.aoi ?? null
+        if (entitlement.boundary.name === 'Study area' && pending.boundary?.name) {
+          merged = {
+            ...entitlement,
+            boundary: {
+              ...entitlement.boundary,
+              name: pending.boundary.name,
+              country: entitlement.boundary.country || pending.boundary.country,
+              parentName: entitlement.boundary.parentName || pending.boundary.parentName,
+            },
+          }
+        }
+      }
+      const saved = saveEntitlement(merged)
+      setMapEntitlements(saved)
+      clearPendingMapRequest()
+      track('study_map_claimed', {
+        boundary: merged.boundary.name,
+        parent: merged.boundary.parentName,
+        country: merged.boundary.country,
+        level: merged.boundary.level >= 0 ? merged.boundary.level : undefined,
+        source: merged.boundary.mode,
+      })
+      setMapReturn({ state: 'idle' })
+      setMapStudio({
+        entitlement: merged,
+        title: studioTitle,
+        aoi: studioAoi,
+        aoiName: studioAoiName,
+        autoGenerate: merged.boundary.mode === 'boundary' || Boolean(studioAoi),
+      })
+    } catch (err) {
+      setMapReturn({
+        state: 'error',
+        checkoutId,
+        message: err instanceof Error ? err.message : 'We could not verify your payment yet.',
+      })
+    }
+  }
+
+  useEffect(() => {
+    let active = true
+    getMapConfig().then((config) => { if (active) setMapConfig(config) })
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    if (mapReturnHandled.current) return
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('map') !== 'return') return
+    mapReturnHandled.current = true
+    const checkoutId = params.get('checkout_id') || ''
+    window.history.replaceState({}, '', `${window.location.pathname}${window.location.hash}`)
+    if (!checkoutId) {
+      setMapReturn({
+        state: 'error',
+        message: 'We could not find the payment reference. If you were charged, use the link in your receipt or contact us.',
+      })
+      return
+    }
+    void claimAndOpenMap(checkoutId)
+    // Run once on return from Creem checkout.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
@@ -245,6 +359,136 @@ function App() {
     [countries, selectedCountry],
   )
 
+  const selectedMapBoundary: StudyAreaBoundary | null = useMemo(() => {
+    if (level === 0) {
+      if (!selectedCountry || selectedCountryCode === undefined) return null
+      return {
+        id: `${selectedCountryCode}:0:${selectedCountryCode}`,
+        name: selectedCountry,
+        level: 0,
+        country: selectedCountry,
+        parentName: null,
+        mode: 'boundary',
+      }
+    }
+    if (specificSelection && selectedBoundaries.length === 1) {
+      const boundary = selectedBoundaries[0]
+      return {
+        id: boundary.id,
+        name: boundary.name,
+        level,
+        country: selectedCountry,
+        parentName: boundary.parent_name ?? (level === 1 ? selectedCountry : null),
+        mode: 'boundary',
+      }
+    }
+    return null
+  }, [level, selectedBoundaries, selectedCountry, selectedCountryCode, specificSelection])
+
+  const selectedMapEntitlement = selectedMapBoundary
+    ? findEntitlementForBoundary(mapEntitlements, selectedMapBoundary.id)
+    : null
+  const recentMapEntitlement = mapEntitlements[0] ?? null
+
+  const handleMapAoiFile = async (file: File | null | undefined) => {
+    if (!file) return
+    setMapAoiBusy(true)
+    setMapAoiError(null)
+    try {
+      const parsed = await parseStudyAreaFile(file)
+      setMapAoi({
+        geojson: parsed.geojson,
+        name: parsed.name,
+        featureCount: parsed.featureCount,
+        vertexCount: parsed.vertexCount,
+      })
+      setMapError(null)
+    } catch (err) {
+      setMapAoiError(err instanceof Error ? err.message : 'That study area file could not be read.')
+    } finally {
+      setMapAoiBusy(false)
+    }
+  }
+
+  const startMapCheckout = async () => {
+    setMapError(null)
+    if (!mapConfig.enabled) {
+      setMapError('Study map checkout is not configured yet.')
+      return
+    }
+    if (mapMode === 'boundary') {
+      if (!selectedMapBoundary) {
+        setMapError('Select one place in the builder first, then create its map.')
+        return
+      }
+      savePendingMapRequest({
+        mode: 'boundary',
+        boundary: selectedMapBoundary,
+        title: mapTitle.trim(),
+        savedAt: Date.now(),
+      })
+      setMapCheckoutBusy(true)
+      try {
+        const { checkoutUrl } = await createMapCheckout({ mode: 'boundary', boundary: selectedMapBoundary })
+        track('study_map_checkout_started', {
+          boundary: selectedMapBoundary.name,
+          parent: selectedMapBoundary.parentName,
+          country: selectedMapBoundary.country,
+          level: selectedMapBoundary.level >= 0 ? selectedMapBoundary.level : undefined,
+          source: 'boundary',
+        })
+        window.location.assign(checkoutUrl)
+      } catch (err) {
+        setMapCheckoutBusy(false)
+        setMapError(err instanceof Error ? err.message : 'Checkout is temporarily unavailable. Please try again.')
+      }
+      return
+    }
+    if (!mapAoi) {
+      setMapAoiError('Upload a study area polygon (GeoJSON or zipped Shapefile) first.')
+      return
+    }
+    const aoiName = mapAoi.name.trim() || 'Study area'
+    const customBoundary: StudyAreaBoundary = {
+      id: 'custom',
+      name: aoiName,
+      level: -1,
+      country: '',
+      parentName: null,
+      mode: 'aoi',
+    }
+    savePendingMapRequest({
+      mode: 'aoi',
+      boundary: customBoundary,
+      title: mapTitle.trim(),
+      aoiName,
+      aoi: mapAoi.geojson,
+      savedAt: Date.now(),
+    })
+    setMapCheckoutBusy(true)
+    try {
+      const { checkoutUrl } = await createMapCheckout({ mode: 'aoi', aoiName })
+      track('study_map_checkout_started', {
+        boundary: aoiName,
+        source: 'aoi',
+      })
+      window.location.assign(checkoutUrl)
+    } catch (err) {
+      setMapCheckoutBusy(false)
+      setMapError(err instanceof Error ? err.message : 'Checkout is temporarily unavailable. Please try again.')
+    }
+  }
+
+  const openMapStudioFromEntitlement = (entitlement: MapEntitlement) => {
+    setMapStudio({
+      entitlement,
+      title: '',
+      aoi: null,
+      aoiName: entitlement.boundary.name,
+      autoGenerate: entitlement.boundary.mode === 'boundary',
+    })
+  }
+
   const toggleBoundary = (boundary: SelectedBoundary) => {
     setDownloaded(false)
     const alreadySelected = selectedBoundaries.some((item) => item.id === boundary.id)
@@ -342,6 +586,7 @@ function App() {
         </a>
         <nav className="nav-links" aria-label="Main navigation">
           <a href="#builder">Builder</a>
+          <a href="#study-map">Study map</a>
           <a href="#how-it-works">How it works</a>
           <a href="https://209.38.197.161/gaul/docs" target="_blank" rel="noreferrer">API docs ↗</a>
         </nav>
@@ -480,6 +725,173 @@ function App() {
               </div>
             </section>
           </div>
+
+          <section id="study-map" className="study-map-section" aria-labelledby="study-map-title">
+            <div className="study-map-grid">
+              <div className="study-map-showcase">
+                <div className="card-kicker"><span>03</span> STUDY AREA MAP · PAID ADD-ON</div>
+                <h2 id="study-map-title">Figure 1, <span>ready for submission.</span></h2>
+                <p className="study-map-lead">
+                  Turn the place you already chose into a publication-ready study area map. Projection, scale bar,
+                  locator insets and source attribution are handled for you — one A4 sheet your reviewers will trust.
+                </p>
+                <div className="study-map-sample">
+                  <div className="study-map-sheet">
+                    <img
+                      src="/samples/study-area-map-sample.png"
+                      alt="Sample study area map of Machakos Town, Kenya with locator insets, legend and scale bar"
+                      loading="lazy"
+                    />
+                  </div>
+                  <div className="study-map-sample-caption">
+                    <div>
+                      <span>ACTUAL OUTPUT</span>
+                      <strong>Machakos Town, Kenya</strong>
+                    </div>
+                    <a href="/samples/study-area-map-sample.pdf" target="_blank" rel="noreferrer">View sample PDF ↗</a>
+                  </div>
+                </div>
+              </div>
+
+              <div className="study-map-offer">
+                <div className="study-map-offer-head">
+                  <span className="study-map-offer-label">ONE MAP · ONE PAYMENT</span>
+                  <div className="study-map-price"><strong>{mapConfig.priceLabel}</strong><span>one-time</span></div>
+                </div>
+                <ul className="study-map-includes">
+                  <li>Vector PDF + 300 dpi PNG, A4 landscape</li>
+                  <li>Correct UTM projection, scale bar, north arrow &amp; graticule</li>
+                  <li>Automatic locator insets from the official parent boundaries</li>
+                  <li>Source &amp; licence line, plus a caption you can paste into the paper</li>
+                  <li>Edit the title and regenerate for 30 days</li>
+                </ul>
+
+                <div className="study-map-choice" role="group" aria-label="Study area type">
+                  <button type="button" className={mapMode === 'boundary' ? 'is-active' : ''} onClick={() => { setMapMode('boundary'); setMapError(null) }}>
+                    This boundary
+                  </button>
+                  <button type="button" className={mapMode === 'aoi' ? 'is-active' : ''} onClick={() => { setMapMode('aoi'); setMapError(null); setMapAoiError(null) }}>
+                    My own polygon
+                  </button>
+                </div>
+
+                {mapMode === 'boundary' ? (
+                  selectedMapBoundary ? (
+                    <div className="study-map-selected">
+                      <span>SELECTED BOUNDARY</span>
+                      <strong>{selectedMapBoundary.name}</strong>
+                      <small>
+                        {[selectedMapBoundary.parentName, selectedMapBoundary.country]
+                          .filter((value, index, list): value is string => Boolean(value) && list.indexOf(value) === index)
+                          .join(', ')}
+                      </small>
+                    </div>
+                  ) : (
+                    <div className="study-map-selected is-empty">
+                      <span>NO SINGLE BOUNDARY SELECTED</span>
+                      <strong>{level === 0 ? 'Pick a country to map' : 'Choose one place in the builder'}</strong>
+                      <small>{level === 0 ? 'The whole country will be the study area.' : 'Switch coverage to “Choose places” and select exactly one region or district.'}</small>
+                    </div>
+                  )
+                ) : (
+                  <div className="study-map-aoi">
+                    {mapAoi ? (
+                      <div className="study-map-aoi-card">
+                        <div>
+                          <span>STUDY AREA NAME</span>
+                          <input
+                            className="study-map-aoi-name-input"
+                            value={mapAoi.name}
+                            onChange={(event) => setMapAoi((current) => current ? { ...current, name: event.target.value } : current)}
+                            placeholder="Name your study area"
+                            maxLength={80}
+                            disabled={mapCheckoutBusy}
+                            aria-label="Study area name"
+                          />
+                          <small>{mapAoi.featureCount} polygon{mapAoi.featureCount === 1 ? '' : 's'} · {formatNumber(mapAoi.vertexCount)} vertices</small>
+                        </div>
+                        <label className="study-map-aoi-replace">
+                          Replace
+                          <input
+                            type="file"
+                            accept=".geojson,.json,.zip"
+                            disabled={mapAoiBusy || mapCheckoutBusy}
+                            onChange={(event) => {
+                              const file = event.target.files?.[0]
+                              void handleMapAoiFile(file)
+                              event.currentTarget.value = ''
+                            }}
+                          />
+                        </label>
+                      </div>
+                    ) : (
+                      <label className={`aoi-drop ${mapAoiBusy ? 'is-busy' : ''}`}>
+                        <input
+                          type="file"
+                          accept=".geojson,.json,.zip"
+                          disabled={mapAoiBusy || mapCheckoutBusy}
+                          onChange={(event) => {
+                            const file = event.target.files?.[0]
+                            void handleMapAoiFile(file)
+                            event.currentTarget.value = ''
+                          }}
+                        />
+                        <strong>{mapAoiBusy ? 'Reading polygon…' : 'Drop your study area polygon'}</strong>
+                        <span>GeoJSON or zipped Shapefile (.shp, .shx, .dbf, .prj) in WGS 84. A park, watershed, village cluster — anything with a boundary.</span>
+                      </label>
+                    )}
+                    {mapAoiError && <p className="feedback-error">{mapAoiError}</p>}
+                  </div>
+                )}
+
+                <div className="study-map-title">
+                  <label className="field-label" htmlFor="study-map-title-input">Map title <span>optional</span></label>
+                  <input
+                    id="study-map-title-input"
+                    type="text"
+                    value={mapTitle}
+                    onChange={(event) => setMapTitle(event.target.value)}
+                    placeholder={`Study area: ${mapMode === 'aoi' ? (mapAoi?.name || 'My study area') : (selectedMapBoundary?.name || '…')}`}
+                    maxLength={110}
+                    disabled={mapCheckoutBusy}
+                  />
+                </div>
+
+                {mapError && <div className="error-message">{mapError}</div>}
+
+                {mapMode === 'boundary' && selectedMapEntitlement ? (
+                  <button type="button" className="download-button study-map-cta" onClick={() => openMapStudioFromEntitlement(selectedMapEntitlement)}>
+                    Open my study area map
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="download-button study-map-cta"
+                    onClick={() => void startMapCheckout()}
+                    disabled={
+                      mapCheckoutBusy
+                      || !mapConfig.enabled
+                      || (mapMode === 'boundary' ? !selectedMapBoundary : (!mapAoi || mapAoiBusy))
+                    }
+                  >
+                    {mapCheckoutBusy
+                      ? 'Opening secure checkout…'
+                      : !mapConfig.enabled
+                        ? 'Study map checkout coming soon'
+                        : `Get my study area map — ${mapConfig.priceLabel}`}
+                  </button>
+                )}
+                <p className="study-map-assurance">
+                  Secure checkout by Creem · Instant download · No subscription · Boundary downloads stay free.
+                </p>
+                {recentMapEntitlement && (!selectedMapEntitlement || recentMapEntitlement.token !== selectedMapEntitlement.token) && (
+                  <button type="button" className="study-map-recent" onClick={() => openMapStudioFromEntitlement(recentMapEntitlement)}>
+                    Open your recent map: {recentMapEntitlement.boundary.name} ↗
+                  </button>
+                )}
+              </div>
+            </div>
+          </section>
         </section>
 
         <section id="how-it-works" className="workflow-section section-wrap">
@@ -487,7 +899,7 @@ function App() {
           <div className="workflow-cards">
             <article><span className="workflow-number">01</span><h3>Choose</h3><p>Search the world by country and administrative level. Pick an entire layer or the exact regions you need.</p></article>
             <article><span className="workflow-number">02</span><h3>Shape</h3><p>Control resolution and format without opening a desktop GIS or writing a conversion script.</p></article>
-            <article><span className="workflow-number">03</span><h3>Ship</h3><p>Download a clean, attributed file now. Connect the same boundary source to your product later.</p></article>
+            <article><span className="workflow-number">03</span><h3>Ship</h3><p>Download a clean, attributed file free. Need Figure 1? Turn the same boundary into a publication-ready study area map.</p></article>
           </div>
         </section>
       </main>
@@ -522,6 +934,46 @@ function App() {
             )}
           </div>
         </div>
+      )}
+
+      {mapReturn.state === 'verifying' && (
+        <div className="feedback-overlay map-return-overlay" role="dialog" aria-modal="true" aria-label="Confirming your payment">
+          <div className="map-return-card">
+            <span className="spinner" />
+            <h3>Confirming your payment…</h3>
+            <p>Hang tight — we’re checking your payment and opening your map studio. Don’t close this tab.</p>
+          </div>
+        </div>
+      )}
+
+      {mapReturn.state === 'error' && (
+        <div className="feedback-overlay map-return-overlay" role="dialog" aria-modal="true" aria-label="Payment confirmation">
+          <div className="feedback-modal map-return-card is-error">
+            <button type="button" className="feedback-close" onClick={() => setMapReturn({ state: 'idle' })} aria-label="Close">×</button>
+            <h3>We couldn’t confirm your payment yet.</h3>
+            <p className="feedback-note">{mapReturn.message || 'If you were charged, your payment is safe. Try again in a moment.'}</p>
+            <div className="map-return-actions">
+              {mapReturn.checkoutId && (
+                <button type="button" className="nav-cta" onClick={() => { void claimAndOpenMap(mapReturn.checkoutId as string) }}>
+                  Try again
+                </button>
+              )}
+              <button type="button" className="study-map-recent" onClick={() => setMapReturn({ state: 'idle' })}>Close</button>
+            </div>
+            <p className="map-return-help">Still stuck? Send us a note with “Feedback / feature request” in the footer and include your receipt email — we’ll sort it out.</p>
+          </div>
+        </div>
+      )}
+
+      {mapStudio && (
+        <StudyMapStudio
+          entitlement={mapStudio.entitlement}
+          initialTitle={mapStudio.title}
+          initialAoi={mapStudio.aoi ?? null}
+          initialAoiName={mapStudio.aoiName}
+          autoGenerate={mapStudio.autoGenerate}
+          onClose={() => setMapStudio(null)}
+        />
       )}
     </div>
   )
