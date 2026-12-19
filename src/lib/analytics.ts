@@ -6,6 +6,10 @@ export type ProductEvent =
   | 'boundary_selected'
   | 'download_started'
   | 'boundary_downloaded'
+  | 'study_map_checkout_started'
+  | 'study_map_claimed'
+  | 'study_map_generated'
+  | 'study_map_downloaded'
 
 export interface BoundaryDownloadEvent {
   name: string
@@ -22,7 +26,6 @@ interface EventDetails {
   selectionCount?: number
   source?: string
 }
-
 const endpoint = '/__globe/events'
 const visitorStorageKey = 'globe.analytics.visitor.v1'
 const pageViewStorageKey = 'globe.analytics.page-viewed.v1'
