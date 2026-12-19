@@ -13,6 +13,18 @@ dataset = "globe_product_events"
 directory = "./dist"
 not_found_handling = "single-page-application"
 
+[vars]
+# Shown on the Study Area Map offer. Keep in sync with the Creem product price.
+MAP_PRICE_LABEL = "$19"
+
+# Study Area Map add-on secrets (set with `wrangler secret put NAME`):
+#   CREEM_API_KEY        Creem API key (test key with CREEM_TEST_MODE=1 to use test-api.creem.io)
+#   CREEM_PRODUCT_MAP    Creem product id for the one-time Study Area Map product
+#   MAP_TOKEN_SECRET     long random string used to sign map passes
+#   MAP_RENDER_URL       base URL of globe-map-service, e.g. https://209.38.197.161/map-api
+#   MAP_RENDER_SECRET    shared secret also set on globe-map-service
+# Optional: CREEM_TEST_MODE=1, CREEM_API_BASE (for a mock server in tests)
+
 # Feedback storage (optional). Create a KV namespace and paste its id below:
 # [[kv_namespaces]]
 # binding = "FEEDBACK_KV"
